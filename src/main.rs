@@ -649,7 +649,7 @@ fn main() -> eframe::Result {
         .expect("Failed to initialize Tokio runtime");
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Pigeon — Offline-First API Client")
+        .with_title("Pigeon - API Tester")
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([840.0, 560.0]);
 
