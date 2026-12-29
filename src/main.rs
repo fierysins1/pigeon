@@ -1,5 +1,8 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod curl;
 mod http_client;
+mod interop;
 mod models;
 mod storage;
 mod theme;
@@ -8,34 +11,90 @@ mod ui;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use egui_phosphor::regular as icons;
 use image::imageops::FilterType;
+use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::models::{ApiRequest, ApiResponse, Collection, Environment, HttpMethod};
+use crate::models::{
+    ApiRequest, ApiResponse, Collection, Environment, HistoryEntry, HttpMethod, push_history_entry,
+};
 use crate::storage::{Storage, WorkspaceState};
 use crate::theme::Palette;
 use crate::ui::request_pane::{RequestTab, show_request_pane};
 use crate::ui::response_pane::{CachedResponse, ResponseTab, show_response_pane};
-use crate::ui::sidebar::{show_environments_modal, show_import_curl_modal, show_sidebar};
+use crate::ui::sidebar::{
+    SidebarTab, show_environments_modal, show_import_curl_modal, show_import_postman_modal,
+    show_sidebar,
+};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+struct HttpJob {
+    seq: u64,
+    request_id: String,
+    request: ApiRequest,
+    env: Option<Environment>,
+    repaint_ctx: egui::Context,
+}
 
 struct ResponseMessage {
     seq: u64,
     request_id: String,
+    executed_request: ApiRequest,
     response: ApiResponse,
 }
 
+/// Spawns a single lightweight OS thread running a `current_thread` Tokio runtime
+/// and a single shared `reqwest::Client`.
+fn spawn_http_worker(resp_tx: Sender<ResponseMessage>) -> tokio_mpsc::UnboundedSender<HttpJob> {
+    let (job_tx, mut job_rx) = tokio_mpsc::unbounded_channel::<HttpJob>();
+
+    std::thread::Builder::new()
+        .name("pigeon-http".to_string())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to initialize single-threaded Tokio runtime");
+
+            runtime.block_on(async move {
+                let shared_client = http_client::build_shared_client();
+
+                while let Some(job) = job_rx.recv().await {
+                    let client = shared_client.clone();
+                    let tx = resp_tx.clone();
+
+                    tokio::spawn(async move {
+                        let executed_request = job.request.clone();
+                        let response =
+                            http_client::execute_request(client, job.request, job.env).await;
+                        let _ = tx.send(ResponseMessage {
+                            seq: job.seq,
+                            request_id: job.request_id,
+                            executed_request,
+                            response,
+                        });
+                        job.repaint_ctx.request_repaint();
+                    });
+                }
+            });
+        })
+        .expect("Failed to spawn Pigeon HTTP worker thread");
+
+    job_tx
+}
+
 struct PigeonApp {
-    runtime: tokio::runtime::Runtime,
-    http_client: reqwest::Client,
+    job_tx: tokio_mpsc::UnboundedSender<HttpJob>,
     storage: Storage,
     app_icon: Option<egui::TextureHandle>,
+    url_input_id: egui::Id,
+    filter_input_id: egui::Id,
 
     collections: Vec<Collection>,
+    history: Vec<HistoryEntry>,
     environments: Vec<Environment>,
     active_env_id: Option<String>,
     selected_col: usize,
@@ -44,9 +103,9 @@ struct PigeonApp {
     responses: HashMap<String, CachedResponse>,
     is_loading: bool,
     active_request_seq: u64,
-    tx: Sender<ResponseMessage>,
     rx: Receiver<ResponseMessage>,
 
+    sidebar_tab: SidebarTab,
     request_tab: RequestTab,
     response_tab: ResponseTab,
     show_auth_secrets: bool,
@@ -58,16 +117,21 @@ struct PigeonApp {
     show_import_curl_modal: bool,
     import_curl_input: String,
     import_curl_error: Option<String>,
+    show_import_postman_modal: bool,
+    import_postman_input: String,
+    import_postman_error: Option<String>,
+
     search_query: String,
     renaming_col_id: Option<String>,
     json_format_error: Option<String>,
     curl_copied_until: Option<f64>,
     copied_until: Option<f64>,
+    status_toast: Option<(String, Color32, f64)>,
     save_error: Option<String>,
 }
 
 impl PigeonApp {
-    fn new(cc: &eframe::CreationContext<'_>, runtime: tokio::runtime::Runtime) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let storage = Storage::default_local();
         let loaded = storage.load_all();
         let app_icon = load_sidebar_icon_texture(&cc.egui_ctx);
@@ -84,20 +148,17 @@ impl PigeonApp {
             .filter(|id| loaded.environments.iter().any(|e| &e.id == id))
             .or_else(|| loaded.environments.first().map(|e| e.id.clone()));
 
-        let http_client = reqwest::Client::builder()
-            .user_agent("Pigeon/0.1 (Native Rust API Client)")
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
-        let (tx, rx) = mpsc::channel();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        let job_tx = spawn_http_worker(resp_tx);
 
         Self {
-            runtime,
-            http_client,
+            job_tx,
             storage,
             app_icon,
+            url_input_id: egui::Id::unique("pigeon_url_input"),
+            filter_input_id: egui::Id::unique("pigeon_sidebar_filter"),
             collections: loaded.collections,
+            history: loaded.history,
             environments: loaded.environments,
             active_env_id,
             selected_col,
@@ -105,8 +166,8 @@ impl PigeonApp {
             responses: HashMap::new(),
             is_loading: false,
             active_request_seq: 0,
-            tx,
-            rx,
+            rx: resp_rx,
+            sidebar_tab: SidebarTab::Collections,
             request_tab: RequestTab::Params,
             response_tab: ResponseTab::Body,
             show_auth_secrets: false,
@@ -117,11 +178,15 @@ impl PigeonApp {
             show_import_curl_modal: false,
             import_curl_input: String::new(),
             import_curl_error: None,
+            show_import_postman_modal: false,
+            import_postman_input: String::new(),
+            import_postman_error: None,
             search_query: String::new(),
             renaming_col_id: None,
             json_format_error: None,
             curl_copied_until: None,
             copied_until: None,
+            status_toast: None,
             save_error: None,
         }
     }
@@ -175,40 +240,80 @@ impl PigeonApp {
         }
     }
 
-    /// Spawns the active request asynchronously on the Tokio runtime without ever blocking egui.
+    fn persist_history(&mut self) {
+        if let Err(err) = self.storage.save_history(&self.history) {
+            self.save_error = Some(err);
+        }
+    }
+
+    fn set_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>, color: Color32) {
+        let now = ctx.input(|i| i.time);
+        self.status_toast = Some((msg.into(), color, now + 2.5));
+    }
+
+    fn focus_and_select_url(&self, ctx: &egui::Context) {
+        let url_id = self.url_input_id;
+        ctx.memory_mut(|m| m.request_focus(url_id));
+        if let Some(req) = self.current_request()
+            && let Some(mut state) = egui::text_edit::TextEditState::load(ctx, url_id)
+        {
+            let char_len = req.url.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                )));
+            state.store(ctx, url_id);
+        }
+    }
+
+    fn create_new_request(&mut self) {
+        self.ensure_valid_selection();
+        let c_idx = self.selected_col;
+        let next_num = self.collections[c_idx].requests.len() + 1;
+        self.collections[c_idx]
+            .requests
+            .push(ApiRequest::new(format!("New Request {next_num}")));
+        self.selected_req = self.collections[c_idx].requests.len() - 1;
+        self.sidebar_tab = SidebarTab::Collections;
+        self.json_format_error = None;
+    }
+
+    /// Dispatches the active request to the single-threaded Tokio worker without blocking egui.
     fn send_current_request(&mut self, ctx: &egui::Context) {
         let Some(request) = self.current_request().cloned() else {
             return;
         };
 
         self.active_request_seq = self.active_request_seq.wrapping_add(1);
-        let seq = self.active_request_seq;
-        let request_id = request.id.clone();
-        let active_env = self.active_environment().cloned();
-        let client = self.http_client.clone();
-        let tx = self.tx.clone();
-        let repaint_ctx = ctx.clone();
+        let job = HttpJob {
+            seq: self.active_request_seq,
+            request_id: request.id.clone(),
+            request,
+            env: self.active_environment().cloned(),
+            repaint_ctx: ctx.clone(),
+        };
 
         self.is_loading = true;
-
-        self.runtime.spawn(async move {
-            let response = http_client::execute_request(client, request, active_env).await;
-            let _ = tx.send(ResponseMessage {
-                seq,
-                request_id,
-                response,
-            });
-            repaint_ctx.request_repaint();
-        });
+        let _ = self.job_tx.send(job);
     }
 
     fn poll_responses(&mut self) {
+        let mut history_dirty = false;
         while let Ok(msg) = self.rx.try_recv() {
+            let entry = HistoryEntry::from_execution(msg.executed_request, &msg.response);
+            push_history_entry(&mut self.history, entry);
+            history_dirty = true;
+
             self.responses
                 .insert(msg.request_id, CachedResponse::from(msg.response));
             if msg.seq == self.active_request_seq {
                 self.is_loading = false;
             }
+        }
+        if history_dirty {
+            self.persist_history();
         }
     }
 }
@@ -222,12 +327,28 @@ impl eframe::App for PigeonApp {
         let mut dirty = false;
         let mut trigger_send = false;
 
-        // Global shortcut: Ctrl+Enter sends current request
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+        // --- Global Keyboard Shortcuts (consumed cleanly to avoid double handling) ---
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
             trigger_send = true;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+            self.focus_and_select_url(&ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.create_new_request();
+            self.focus_and_select_url(&ctx);
+            dirty = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.sidebar_tab = SidebarTab::Collections;
+            ctx.memory_mut(|m| m.request_focus(self.filter_input_id));
+        }
 
-        // --- Left Sidebar (default 260px, resizable >= 220px, SURFACE fill) ---
+        // --- Left Sidebar ---
+        let mut export_collection_idx: Option<usize> = None;
+        let mut load_history_action: Option<(HistoryEntry, bool)> = None;
+        let mut clear_history = false;
+
         egui::Panel::left("pigeon_sidebar")
             .resizable(true)
             .default_size(260.0)
@@ -242,7 +363,10 @@ impl eframe::App for PigeonApp {
                 let outcome = show_sidebar(
                     ui,
                     self.app_icon.as_ref(),
+                    self.filter_input_id,
+                    &mut self.sidebar_tab,
                     &mut self.collections,
+                    &self.history,
                     &self.environments,
                     &self.active_env_id,
                     &mut self.selected_col,
@@ -260,13 +384,97 @@ impl eframe::App for PigeonApp {
                     self.show_import_curl_modal = true;
                     self.import_curl_error = None;
                 }
+                if outcome.open_import_postman_modal {
+                    self.show_import_postman_modal = true;
+                    self.import_postman_error = None;
+                }
+                if outcome.export_collection_idx.is_some() {
+                    export_collection_idx = outcome.export_collection_idx;
+                }
+                if outcome.load_history_entry.is_some() {
+                    load_history_action = outcome.load_history_entry;
+                }
+                if outcome.clear_history {
+                    clear_history = true;
+                }
                 if outcome.selection_changed {
                     self.json_format_error = None;
                     dirty = true;
                 }
             });
 
-        // --- Central Workspace (CANVAS background + SURFACE cards) ---
+        if clear_history {
+            self.history.clear();
+            self.persist_history();
+        }
+
+        if let Some((entry, replay_now)) = load_history_action {
+            self.ensure_valid_selection();
+            let req = &mut self.collections[self.selected_col].requests[self.selected_req];
+            let keep_id = req.id.clone();
+            *req = entry.request;
+            req.id = keep_id;
+            self.json_format_error = None;
+            dirty = true;
+            if replay_now {
+                trigger_send = true;
+            }
+        }
+
+        if let Some(c_idx) = export_collection_idx
+            && let Some(col) = self.collections.get(c_idx)
+        {
+            match interop::export_postman_v2_1(col) {
+                Ok(json_out) => {
+                    let safe_name: String = col
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let default_file = format!(
+                        "{}.postman_collection.json",
+                        if safe_name.is_empty() {
+                            "collection"
+                        } else {
+                            safe_name.as_str()
+                        }
+                    );
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(&default_file)
+                        .add_filter("Postman Collection JSON", &["json"])
+                        .save_file()
+                    {
+                        match std::fs::write(&path, format!("{json_out}\n")) {
+                            Ok(()) => {
+                                self.set_toast(
+                                    &ctx,
+                                    format!("Exported to {}", path.display()),
+                                    Palette::GREEN,
+                                );
+                            }
+                            Err(err) => {
+                                self.set_toast(
+                                    &ctx,
+                                    format!("Export failed: {err}"),
+                                    Palette::RED,
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.set_toast(&ctx, err, Palette::RED);
+                }
+            }
+        }
+
+        // --- Central Workspace ---
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -292,7 +500,6 @@ impl eframe::App for PigeonApp {
                             let req = &mut self.collections[self.selected_col].requests
                                 [self.selected_req];
 
-                            // HTTP Method Dropdown colored via theme::method_color
                             egui::ComboBox::from_id_salt("http_method_selector")
                                 .width(88.0)
                                 .selected_text(
@@ -316,7 +523,6 @@ impl eframe::App for PigeonApp {
                                     }
                                 });
 
-                            // URL Input (fills remaining width minus Send & Layout buttons)
                             let gap = ui.spacing().item_spacing.x;
                             let send_w = 104.0;
                             let split_btn_w = 34.0;
@@ -324,16 +530,22 @@ impl eframe::App for PigeonApp {
                                 (ui.available_width() - send_w - split_btn_w - gap * 2.0)
                                     .max(140.0);
 
-                            let url_resp = ui.add_sized(
-                                [url_w, 32.0],
-                                egui::TextEdit::singleline(&mut req.url)
-                                    .desired_width(url_w)
-                                    .hint_text(
-                                        "https://api.example.com/v1/resource or {{BASE_URL}}/posts",
-                                    )
-                                    .font(FontId::monospace(13.5))
-                                    .text_color(Palette::TEXT_PRIMARY),
-                            );
+                            let url_resp = ui
+                                .add_sized(
+                                    [url_w, 32.0],
+                                    egui::TextEdit::singleline(&mut req.url)
+                                        .id(self.url_input_id)
+                                        .desired_width(url_w)
+                                        .hint_text(
+                                            "https://api.example.com/v1/resource or {{BASE_URL}}/posts",
+                                        )
+                                        .font(FontId::monospace(13.5))
+                                        .text_color(Palette::TEXT_PRIMARY),
+                                )
+                                .on_hover_text(
+                                    "Request URL (Ctrl+L) — press Enter to send, or paste a cURL command",
+                                );
+
                             if url_resp.changed() {
                                 if curl::looks_like_curl_command(&req.url)
                                     && let Ok(parsed) = curl::parse_curl(&req.url)
@@ -344,6 +556,7 @@ impl eframe::App for PigeonApp {
                                     req.headers = parsed.headers;
                                     req.auth = parsed.auth;
                                     req.body = parsed.body;
+                                    req.body_mode = parsed.body_mode;
                                     if req.name.trim().is_empty()
                                         || req.name.starts_with("New Request")
                                     {
@@ -359,7 +572,6 @@ impl eframe::App for PigeonApp {
                                 trigger_send = true;
                             }
 
-                            // Primary Accent Send Button (Palette::ACCENT fill + WHITE text)
                             let send_clicked = if self.is_loading {
                                 egui::Frame::new()
                                     .fill(Palette::ACCENT.gamma_multiply(0.82))
@@ -397,6 +609,7 @@ impl eframe::App for PigeonApp {
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(Vec2::new(send_w, 32.0)),
                                 )
+                                .on_hover_text("Send request (Ctrl+Enter)")
                                 .clicked()
                             };
 
@@ -404,7 +617,6 @@ impl eframe::App for PigeonApp {
                                 trigger_send = true;
                             }
 
-                            // Layout orientation toggle (Top/Bottom vs Left/Right)
                             let split_icon = if self.split_side_by_side {
                                 icons::ROWS
                             } else {
@@ -440,7 +652,17 @@ impl eframe::App for PigeonApp {
                         });
                     });
 
-                if let Some(err) = self.save_error.as_deref() {
+                // Brief status toast / storage warning (only repaints while active)
+                if let Some((msg, color, until)) = self.status_toast.clone() {
+                    let now = ctx.input(|i| i.time);
+                    if now < until {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(11.5).color(color));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    } else {
+                        self.status_toast = None;
+                    }
+                } else if let Some(err) = self.save_error.as_deref() {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("Storage warning: {err}"))
@@ -583,7 +805,30 @@ impl eframe::App for PigeonApp {
             let c_idx = self.selected_col;
             self.collections[c_idx].requests.push(imported_req);
             self.selected_req = self.collections[c_idx].requests.len() - 1;
+            self.sidebar_tab = SidebarTab::Collections;
             self.json_format_error = None;
+            dirty = true;
+        }
+
+        // --- Import Postman v2.1 Modal ---
+        if let Some(imported_col) = show_import_postman_modal(
+            &ctx,
+            &mut self.show_import_postman_modal,
+            &mut self.import_postman_input,
+            &mut self.import_postman_error,
+        ) {
+            let count = imported_col.requests.len();
+            let name = imported_col.name.clone();
+            self.collections.push(imported_col);
+            self.selected_col = self.collections.len() - 1;
+            self.selected_req = 0;
+            self.sidebar_tab = SidebarTab::Collections;
+            self.json_format_error = None;
+            self.set_toast(
+                &ctx,
+                format!("Imported '{name}' ({count} requests)"),
+                Palette::GREEN,
+            );
             dirty = true;
         }
 
@@ -618,7 +863,9 @@ fn load_sidebar_icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle>
     let (width, height) = img.dimensions();
     let color_image =
         egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], img.as_raw());
-    Some(ctx.load_texture("pigeon_app_icon", color_image, egui::TextureOptions::LINEAR))
+    let tex = ctx.load_texture("pigeon_app_icon", color_image, egui::TextureOptions::LINEAR);
+    // Temporary `img` and `color_image` RGBA buffers are dropped immediately on return.
+    Some(tex)
 }
 
 fn resolve_initial_selection(
@@ -642,14 +889,8 @@ fn resolve_initial_selection(
 }
 
 fn main() -> eframe::Result {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("Failed to initialize Tokio runtime");
-
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Pigeon - API Tester")
+        .with_title("Pigeon — Offline-First API Client")
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([840.0, 560.0]);
 
@@ -660,6 +901,9 @@ fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
 
@@ -669,7 +913,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::apply_pigeon_theme(&cc.egui_ctx);
             theme::apply_custom_fonts(&cc.egui_ctx);
-            Ok(Box::new(PigeonApp::new(cc, runtime)))
+            Ok(Box::new(PigeonApp::new(cc)))
         }),
     )
 }

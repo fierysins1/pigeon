@@ -1,5 +1,7 @@
 use crate::http_client::substitute_variables;
-use crate::models::{ApiRequest, AuthConfig, Environment, HttpMethod, KeyValue, generate_id};
+use crate::models::{
+    ApiRequest, AuthConfig, BodyMode, Environment, FormFieldType, HttpMethod, KeyValue, generate_id,
+};
 
 /// Parses a `curl` command (single-line or multiline with Unix `\` or Windows `^` continuations,
 /// including Chrome/Firefox DevTools output) into an `ApiRequest`.
@@ -179,6 +181,7 @@ pub fn parse_curl(input: &str) -> Result<ApiRequest, String> {
         params,
         headers,
         body,
+        body_mode: BodyMode::RawJson,
         auth,
     })
 }
@@ -282,9 +285,30 @@ pub fn to_curl(req: &ApiRequest, env: Option<&Environment>) -> String {
         }
     }
 
-    let resolved_body = substitute_variables(&req.body, env);
-    if !resolved_body.is_empty() {
-        lines.push(format!("-d {}", shell_single_quote(&resolved_body)));
+    match &req.body_mode {
+        BodyMode::RawJson => {
+            let resolved_body = substitute_variables(&req.body, env);
+            if !resolved_body.is_empty() {
+                lines.push(format!("-d {}", shell_single_quote(&resolved_body)));
+            }
+        }
+        BodyMode::MultipartFormData { fields } => {
+            for field in fields {
+                if !field.enabled {
+                    continue;
+                }
+                let k = substitute_variables(&field.key, env).trim().to_string();
+                if k.is_empty() {
+                    continue;
+                }
+                let v = substitute_variables(&field.value, env);
+                let arg = match field.field_type {
+                    FormFieldType::Text => format!("{k}={v}"),
+                    FormFieldType::File => format!("{k}=@{}", v.trim()),
+                };
+                lines.push(format!("-F {}", shell_single_quote(&arg)));
+            }
+        }
     }
 
     lines.join(" \\\n  ")

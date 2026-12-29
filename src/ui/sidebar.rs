@@ -1,14 +1,25 @@
 use egui::{Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use egui_phosphor::regular as icons;
 
-use crate::models::{ApiRequest, Collection, Environment};
-use crate::theme::Palette;
-use crate::ui::{icon_button, key_value_editor, method_badge};
+use crate::models::{ApiRequest, Collection, Environment, HistoryEntry};
+use crate::theme::{self, Palette};
+use crate::ui::{icon_button, key_value_editor, method_badge, tab_button};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarTab {
+    #[default]
+    Collections,
+    History,
+}
 
 pub struct SidebarOutcome {
     pub dirty: bool,
     pub open_env_modal: bool,
     pub open_import_curl_modal: bool,
+    pub open_import_postman_modal: bool,
+    pub export_collection_idx: Option<usize>,
+    pub load_history_entry: Option<(HistoryEntry, bool)>,
+    pub clear_history: bool,
     pub selection_changed: bool,
 }
 
@@ -16,7 +27,10 @@ pub struct SidebarOutcome {
 pub fn show_sidebar(
     ui: &mut egui::Ui,
     app_icon: Option<&egui::TextureHandle>,
+    filter_input_id: egui::Id,
+    sidebar_tab: &mut SidebarTab,
     collections: &mut Vec<Collection>,
+    history: &[HistoryEntry],
     environments: &[Environment],
     active_env_id: &Option<String>,
     selected_col: &mut usize,
@@ -28,6 +42,10 @@ pub fn show_sidebar(
         dirty: false,
         open_env_modal: false,
         open_import_curl_modal: false,
+        open_import_postman_modal: false,
+        export_collection_idx: None,
+        load_history_entry: None,
+        clear_history: false,
         selection_changed: false,
     };
 
@@ -51,7 +69,7 @@ pub fn show_sidebar(
 
     ui.add_space(6.0);
 
-    // --- Primary Actions: + New Request & New Collection (strictly fits sidebar width) ---
+    // --- Primary Actions: + New Request & New Collection ---
     ui.horizontal(|ui| {
         let gap = ui.spacing().item_spacing.x;
         let col_btn_w = 34.0;
@@ -68,7 +86,11 @@ pub fn show_sidebar(
         .truncate()
         .min_size(Vec2::new(req_btn_w, 30.0));
 
-        if ui.add_sized([req_btn_w, 30.0], new_req_btn).clicked() {
+        if ui
+            .add_sized([req_btn_w, 30.0], new_req_btn)
+            .on_hover_text("New Request (Ctrl+N)")
+            .clicked()
+        {
             if collections.is_empty() {
                 collections.push(Collection::new("My Collection"));
                 *selected_col = 0;
@@ -80,6 +102,7 @@ pub fn show_sidebar(
                 .push(ApiRequest::new(format!("New Request {next_num}")));
             *selected_col = c_idx;
             *selected_req = collections[c_idx].requests.len() - 1;
+            *sidebar_tab = SidebarTab::Collections;
             outcome.dirty = true;
             outcome.selection_changed = true;
         }
@@ -109,6 +132,7 @@ pub fn show_sidebar(
             collections.push(col);
             *selected_col = collections.len() - 1;
             *selected_req = 0;
+            *sidebar_tab = SidebarTab::Collections;
             outcome.dirty = true;
             outcome.selection_changed = true;
         }
@@ -116,26 +140,47 @@ pub fn show_sidebar(
 
     ui.add_space(4.0);
 
-    // --- Import cURL Button (strictly fits sidebar width) ---
-    let import_curl_btn = egui::Button::new(
-        RichText::new(format!("{}  Import cURL", icons::TERMINAL))
-            .size(12.5)
-            .color(Palette::TEXT_PRIMARY),
-    )
-    .truncate()
-    .min_size(Vec2::new(sidebar_w, 28.0));
+    // --- Import Row: cURL + Postman v2.1 ---
+    ui.horizontal(|ui| {
+        let gap = ui.spacing().item_spacing.x;
+        let half_w = ((sidebar_w - gap) * 0.5).max(80.0);
 
-    if ui
-        .add_sized([sidebar_w, 28.0], import_curl_btn)
-        .on_hover_text("Import a request from a cURL command")
-        .clicked()
-    {
-        outcome.open_import_curl_modal = true;
-    }
+        let import_curl_btn = egui::Button::new(
+            RichText::new(format!("{} cURL", icons::TERMINAL))
+                .size(12.0)
+                .color(Palette::TEXT_PRIMARY),
+        )
+        .truncate()
+        .min_size(Vec2::new(half_w, 28.0));
+
+        if ui
+            .add_sized([half_w, 28.0], import_curl_btn)
+            .on_hover_text("Import a request from a cURL command")
+            .clicked()
+        {
+            outcome.open_import_curl_modal = true;
+        }
+
+        let import_postman_btn = egui::Button::new(
+            RichText::new(format!("{} Postman", icons::DOWNLOAD_SIMPLE))
+                .size(12.0)
+                .color(Palette::TEXT_PRIMARY),
+        )
+        .truncate()
+        .min_size(Vec2::new(half_w, 28.0));
+
+        if ui
+            .add_sized([half_w, 28.0], import_postman_btn)
+            .on_hover_text("Import Postman Collection v2.1 JSON")
+            .clicked()
+        {
+            outcome.open_import_postman_modal = true;
+        }
+    });
 
     ui.add_space(4.0);
 
-    // --- Active Environment Button (strictly fits sidebar width & truncates cleanly) ---
+    // --- Active Environment Button ---
     let active_env_name = active_env_id
         .as_ref()
         .and_then(|id| environments.iter().find(|e| &e.id == id))
@@ -162,20 +207,103 @@ pub fn show_sidebar(
 
     ui.add_space(6.0);
 
-    // --- Filter Input (strictly constrained via desired_width) ---
-    ui.add_sized(
-        [sidebar_w, 28.0],
-        egui::TextEdit::singleline(search_query)
-            .desired_width(sidebar_w)
-            .hint_text(format!("{} Filter requests...", icons::MAGNIFYING_GLASS))
-            .font(FontId::proportional(12.5)),
-    );
+    // --- Collections / History Tab Switcher ---
+    let hist_label = if history.is_empty() {
+        format!("{} History", icons::CLOCK_COUNTER_CLOCKWISE)
+    } else {
+        format!("{} History ({})", icons::CLOCK_COUNTER_CLOCKWISE, history.len())
+    };
+    ui.horizontal(|ui| {
+        if tab_button(
+            ui,
+            "Collections",
+            *sidebar_tab == SidebarTab::Collections,
+        )
+        .clicked()
+        {
+            *sidebar_tab = SidebarTab::Collections;
+        }
+        if tab_button(ui, &hist_label, *sidebar_tab == SidebarTab::History).clicked() {
+            *sidebar_tab = SidebarTab::History;
+        }
+    });
 
     ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(2.0);
 
-    // --- Collections & Requests Tree ---
+    match *sidebar_tab {
+        SidebarTab::Collections => {
+            // --- Filter Input (explicit ID for Ctrl+F focus) ---
+            ui.add_sized(
+                [sidebar_w, 28.0],
+                egui::TextEdit::singleline(search_query)
+                    .id(filter_input_id)
+                    .desired_width(sidebar_w)
+                    .hint_text(format!("{} Filter requests...", icons::MAGNIFYING_GLASS))
+                    .font(FontId::proportional(12.5)),
+            )
+            .on_hover_text("Filter requests (Ctrl+F)");
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+
+            show_collections_tree(
+                ui,
+                collections,
+                selected_col,
+                selected_req,
+                search_query,
+                renaming_col_id,
+                &mut outcome,
+            );
+        }
+        SidebarTab::History => {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("RECENT REQUESTS")
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::TEXT_MUTED),
+                    );
+                },
+                |ui| {
+                    if !history.is_empty()
+                        && icon_button(
+                            ui,
+                            icons::TRASH,
+                            13.0,
+                            Palette::TEXT_MUTED,
+                            "Clear history",
+                        )
+                        .clicked()
+                    {
+                        outcome.clear_history = true;
+                    }
+                },
+            );
+
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+
+            show_history_list(ui, history, &mut outcome);
+        }
+    }
+
+    outcome
+}
+
+fn show_collections_tree(
+    ui: &mut egui::Ui,
+    collections: &mut Vec<Collection>,
+    selected_col: &mut usize,
+    selected_req: &mut usize,
+    search_query: &str,
+    renaming_col_id: &mut Option<String>,
+    outcome: &mut SidebarOutcome,
+) {
     let filter_lower = search_query.trim().to_lowercase();
     let mut add_req_to_col: Option<usize> = None;
     let mut delete_col_idx: Option<usize> = None;
@@ -200,7 +328,6 @@ pub fn show_sidebar(
                         true,
                     );
 
-                    // Collection header bar using egui::Sides so left side truncates and icons never clip
                     let mut stop_renaming = false;
                     let mut start_renaming = false;
                     let mut toggle_renaming = false;
@@ -262,7 +389,7 @@ pub fn show_sidebar(
                                     }
                                 },
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.spacing_mut().item_spacing.x = 1.0;
                                     if total_collections > 1
                                         && icon_button(
                                             ui,
@@ -274,6 +401,18 @@ pub fn show_sidebar(
                                         .clicked()
                                     {
                                         delete_col_idx = Some(c_idx);
+                                    }
+
+                                    if icon_button(
+                                        ui,
+                                        icons::EXPORT,
+                                        13.0,
+                                        Palette::TEXT_MUTED,
+                                        "Export as Postman v2.1 JSON",
+                                    )
+                                    .clicked()
+                                    {
+                                        outcome.export_collection_idx = Some(c_idx);
                                     }
 
                                     if icon_button(
@@ -291,7 +430,7 @@ pub fn show_sidebar(
                                     if icon_button(
                                         ui,
                                         icons::PENCIL_SIMPLE,
-                                        13.0,
+                                        12.5,
                                         Palette::TEXT_MUTED,
                                         "Rename collection",
                                     )
@@ -316,7 +455,6 @@ pub fn show_sidebar(
                         };
                     }
 
-                    // Collection request list
                     state.show_body_indented(&header_resp, ui, |ui| {
                         let req_count = col.requests.len();
                         for (r_idx, req) in col.requests.iter().enumerate() {
@@ -427,7 +565,6 @@ pub fn show_sidebar(
             }
         });
 
-    // Apply deferred mutations cleanly.
     if let Some(c_idx) = add_req_to_col {
         let next = collections[c_idx].requests.len() + 1;
         collections[c_idx]
@@ -468,8 +605,131 @@ pub fn show_sidebar(
         outcome.dirty = true;
         outcome.selection_changed = true;
     }
+}
 
-    outcome
+fn show_history_list(
+    ui: &mut egui::Ui,
+    history: &[HistoryEntry],
+    outcome: &mut SidebarOutcome,
+) {
+    if history.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new("No requests sent yet.")
+                .size(12.0)
+                .color(Palette::TEXT_MUTED)
+                .italics(),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("sidebar_history_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for entry in history {
+                ui.push_id(&entry.id, |ui| {
+                    let frame_resp = egui::Frame::new()
+                        .fill(Palette::CANVAS)
+                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(7, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            let mut load_clicked = false;
+                            let mut replay_clicked = false;
+                            egui::Sides::new().shrink_left().show(
+                                ui,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    method_badge(ui, entry.request.method, true);
+
+                                    let url_display = if entry.request.url.trim().is_empty() {
+                                        entry.request.name.as_str()
+                                    } else {
+                                        entry.request.url.as_str()
+                                    };
+
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(url_display)
+                                                .size(12.0)
+                                                .color(Palette::TEXT_PRIMARY),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if resp.clicked() {
+                                        load_clicked = true;
+                                    }
+                                },
+                                |ui| {
+                                    if icon_button(
+                                        ui,
+                                        icons::PLAY,
+                                        12.5,
+                                        Palette::ACCENT_HOVER,
+                                        "Load & replay immediately",
+                                    )
+                                    .clicked()
+                                    {
+                                        replay_clicked = true;
+                                    }
+                                },
+                            );
+
+                            if replay_clicked {
+                                outcome.load_history_entry = Some((entry.clone(), true));
+                            } else if load_clicked {
+                                outcome.load_history_entry = Some((entry.clone(), false));
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                match entry.status {
+                                    Some(code) => {
+                                        ui.label(
+                                            RichText::new(format!("{code}"))
+                                                .font(FontId::monospace(10.5))
+                                                .strong()
+                                                .color(theme::status_color(code)),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("ERR")
+                                                .font(FontId::monospace(10.5))
+                                                .strong()
+                                                .color(Palette::RED),
+                                        );
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} ms", entry.duration_ms))
+                                        .font(FontId::monospace(10.5))
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                // Show HH:MM:SS portion compactly
+                                let short_time = entry
+                                    .timestamp
+                                    .split_once(' ')
+                                    .map_or(entry.timestamp.as_str(), |(_, t)| t);
+                                ui.label(
+                                    RichText::new(short_time)
+                                        .font(FontId::monospace(10.5))
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            });
+                        });
+
+                    if frame_resp.response.interact(egui::Sense::click()).clicked() {
+                        outcome.load_history_entry = Some((entry.clone(), false));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
 }
 
 fn clamp_selection(collections: &[Collection], selected_col: &mut usize, selected_req: &mut usize) {
@@ -521,7 +781,7 @@ pub fn show_environments_modal(
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(
-                    "Use {{VARIABLE}} syntax in URLs, Query Params, Headers, and JSON Bodies.",
+                    "Use {{VARIABLE}} syntax in URLs, Query Params, Headers, Auth, and Bodies.",
                 )
                 .size(12.0)
                 .color(Palette::TEXT_MUTED),
@@ -529,7 +789,6 @@ pub fn show_environments_modal(
             ui.add_space(10.0);
 
             ui.columns(2, |columns| {
-                // Left column: Environment list
                 let left = &mut columns[0];
                 left.set_max_width(220.0);
 
@@ -563,7 +822,6 @@ pub fn show_environments_modal(
 
                 left.add_space(6.0);
 
-                // "No Environment" active toggle
                 let none_active = active_env_id.is_none();
                 let none_icon = if none_active {
                     icons::CHECK_CIRCLE
@@ -614,7 +872,7 @@ pub fn show_environments_modal(
                                 Palette::CANVAS
                             };
                             let stroke = if is_editing {
-                                Stroke::new(1.0, Palette::ACCENT.gamma_multiply(0.75))
+                                Stroke::new(1.0, Palette::ACCENT)
                             } else {
                                 Stroke::new(1.0, Palette::BORDER)
                             };
@@ -697,7 +955,6 @@ pub fn show_environments_modal(
                     dirty = true;
                 }
 
-                // Right column: Selected environment editor
                 let right = &mut columns[1];
                 if let Some(env) = environments.get_mut(*editing_env_idx) {
                     let is_active = active_env_id.as_deref() == Some(env.id.as_str());
@@ -855,6 +1112,141 @@ pub fn show_import_curl_modal(
                         Ok(req) => {
                             imported = Some(req);
                             curl_input.clear();
+                            *error_msg = None;
+                            close_requested = true;
+                        }
+                        Err(err) => {
+                            *error_msg = Some(err);
+                        }
+                    }
+                }
+
+                if ui
+                    .add(egui::Button::new(
+                        RichText::new("Cancel").color(Palette::TEXT_PRIMARY),
+                    ))
+                    .clicked()
+                {
+                    *error_msg = None;
+                    close_requested = true;
+                }
+            });
+        });
+
+    *open = keep_open && !close_requested;
+    imported
+}
+
+/// Renders the Import Postman Collection v2.1 modal (file picker via `rfd` or JSON paste).
+pub fn show_import_postman_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    json_input: &mut String,
+    error_msg: &mut Option<String>,
+) -> Option<Collection> {
+    if !*open {
+        return None;
+    }
+
+    let mut imported: Option<Collection> = None;
+    let mut keep_open = *open;
+    let mut close_requested = false;
+
+    egui::Window::new(format!("{}  Import Postman Collection v2.1", icons::DOWNLOAD_SIMPLE))
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(Vec2::new(620.0, 400.0))
+        .min_size(Vec2::new(460.0, 320.0))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(Palette::SURFACE)
+                .stroke(Stroke::new(1.0, Palette::BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("Select a Postman v2.1 .json file or paste its JSON below.")
+                            .size(12.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new(format!("{} Browse File...", icons::FOLDER_OPEN))
+                                .size(12.0)
+                                .color(Palette::TEXT_PRIMARY),
+                        ))
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Postman Collection JSON", &["json"])
+                            .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(contents) => {
+                                *json_input = contents;
+                                *error_msg = None;
+                            }
+                            Err(err) => {
+                                *error_msg = Some(format!("Failed to read file: {err}"));
+                            }
+                        }
+                    }
+                },
+            );
+
+            ui.add_space(8.0);
+
+            let footer_h = if error_msg.is_some() { 68.0 } else { 44.0 };
+            let editor_h = (ui.available_height() - footer_h).max(160.0);
+            let editor_w = ui.available_width();
+
+            egui::ScrollArea::both()
+                .id_salt("import_postman_editor_scroll")
+                .max_height(editor_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let resp = ui.add_sized(
+                        [editor_w.max(200.0), editor_h],
+                        egui::TextEdit::multiline(json_input)
+                            .code_editor()
+                            .font(FontId::monospace(12.0))
+                            .text_color(Palette::TEXT_PRIMARY)
+                            .hint_text("{\n  \"info\": { \"name\": \"My API\", \"schema\": \"https://schema.getpostman.com/json/collection/v2.1.0/collection.json\" },\n  \"item\": [ ... ]\n}")
+                            .lock_focus(true),
+                    );
+                    if resp.changed() {
+                        *error_msg = None;
+                    }
+                });
+
+            if let Some(err) = error_msg.as_deref() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(12.0).color(Palette::RED));
+            }
+
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let import_btn = egui::Button::new(
+                    RichText::new(format!("{} Import Collection", icons::PLUS))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Palette::ACCENT)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(6));
+
+                if ui.add(import_btn).clicked() {
+                    match crate::interop::import_postman_v2_1(json_input) {
+                        Ok(col) => {
+                            imported = Some(col);
+                            json_input.clear();
                             *error_msg = None;
                             close_requested = true;
                         }

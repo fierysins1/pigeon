@@ -1,10 +1,22 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::str::FromStr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::models::{ApiRequest, ApiResponse, AuthConfig, Environment};
+use crate::models::{ApiRequest, ApiResponse, AuthConfig, BodyMode, Environment, FormFieldType};
+
+/// Builds a single shared, low-memory `reqwest::Client` with modest connection pooling.
+pub fn build_shared_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("Pigeon/0.1 (Native Rust API Client)")
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Substitutes `{{VARIABLE}}` placeholders in `input` using enabled variables from `env`.
 ///
@@ -49,7 +61,6 @@ pub fn substitute_variables(input: &str, env: Option<&Environment>) -> String {
             }
             rest = &after_open[close_idx + 2..];
         } else {
-            // Unclosed `{{` — emit the remainder verbatim.
             output.push_str(&rest[open_idx..]);
             return output;
         }
@@ -59,8 +70,8 @@ pub fn substitute_variables(input: &str, env: Option<&Environment>) -> String {
     output
 }
 
-/// Executes an `ApiRequest` asynchronously on the Tokio runtime, applying `{{VARIABLE}}`
-/// substitution across URL, query params, headers, and body.
+/// Executes an `ApiRequest` asynchronously on the background Tokio runtime, applying
+/// `{{VARIABLE}}` substitution across URL, query params, headers, auth, and body / form-data.
 pub async fn execute_request(
     client: reqwest::Client,
     request: ApiRequest,
@@ -77,10 +88,11 @@ pub async fn execute_request(
         return ApiResponse::error_response("URL cannot be empty.", start.elapsed().as_millis());
     }
 
-    // Ergonomic default: if user enters `localhost:8080/health` without scheme, prepend `http://`.
     if !url.contains("://") {
         url = format!("http://{url}");
     }
+
+    let is_multipart = matches!(request.body_mode, BodyMode::MultipartFormData { .. });
 
     // Build headers with variable substitution.
     let mut header_map = HeaderMap::new();
@@ -103,6 +115,11 @@ pub async fn execute_request(
                 );
             }
         };
+
+        // Do not override multipart boundary header when sending MultipartFormData.
+        if is_multipart && name == reqwest::header::CONTENT_TYPE {
+            continue;
+        }
 
         let value = match HeaderValue::from_str(val_str.trim()) {
             Ok(v) => v,
@@ -196,16 +213,79 @@ pub async fn execute_request(
         }
     }
 
-    // Substitute body variables.
-    let resolved_body = substitute_variables(&request.body, env_ref);
-    if !resolved_body.trim().is_empty()
-        && !has_content_type
-        && serde_json::from_str::<serde_json::Value>(resolved_body.trim()).is_ok()
-    {
-        header_map.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+    // Prepare body payload depending on BodyMode.
+    let mut raw_body_payload: Option<String> = None;
+    let mut multipart_form: Option<reqwest::multipart::Form> = None;
+
+    match &request.body_mode {
+        BodyMode::RawJson => {
+            let resolved_body = substitute_variables(&request.body, env_ref);
+            if !resolved_body.trim().is_empty()
+                && !has_content_type
+                && serde_json::from_str::<serde_json::Value>(resolved_body.trim()).is_ok()
+            {
+                header_map.insert(
+                    reqwest::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            if !resolved_body.is_empty() {
+                raw_body_payload = Some(resolved_body);
+            }
+        }
+        BodyMode::MultipartFormData { fields } => {
+            let mut form = reqwest::multipart::Form::new();
+            let mut any_field = false;
+
+            for field in fields {
+                if !field.enabled {
+                    continue;
+                }
+                let resolved_key = substitute_variables(&field.key, env_ref).trim().to_string();
+                if resolved_key.is_empty() {
+                    continue;
+                }
+                any_field = true;
+
+                match field.field_type {
+                    FormFieldType::Text => {
+                        let resolved_val = substitute_variables(&field.value, env_ref);
+                        form = form.text(resolved_key, resolved_val);
+                    }
+                    FormFieldType::File => {
+                        let resolved_path =
+                            substitute_variables(&field.value, env_ref).trim().to_string();
+                        if resolved_path.is_empty() {
+                            return ApiResponse::error_response(
+                                format!("File path is empty for form field '{resolved_key}'."),
+                                start.elapsed().as_millis(),
+                            );
+                        }
+                        let path = Path::new(&resolved_path);
+                        let bytes = match std::fs::read(path) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return ApiResponse::error_response(
+                                    format!("Could not read file '{resolved_path}': {err}"),
+                                    start.elapsed().as_millis(),
+                                );
+                            }
+                        };
+                        let file_name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("upload.bin")
+                            .to_string();
+                        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name);
+                        form = form.part(resolved_key, part);
+                    }
+                }
+            }
+
+            if any_field {
+                multipart_form = Some(form);
+            }
+        }
     }
 
     let mut builder = client
@@ -220,8 +300,10 @@ pub async fn execute_request(
         builder = builder.query(&query_params);
     }
 
-    if !resolved_body.is_empty() {
-        builder = builder.body(resolved_body);
+    if let Some(form) = multipart_form {
+        builder = builder.multipart(form);
+    } else if let Some(body) = raw_body_payload {
+        builder = builder.body(body);
     }
 
     match builder.send().await {
@@ -328,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_request_json_without_auth_deserializes_to_none() {
+    fn legacy_request_json_without_auth_or_body_mode_deserializes() {
         let legacy_json = r#"{
             "id": "legacy_1",
             "name": "Legacy",
@@ -337,5 +419,6 @@ mod tests {
         }"#;
         let parsed: ApiRequest = serde_json::from_str(legacy_json).expect("should deserialize");
         assert_eq!(parsed.auth, AuthConfig::None);
+        assert_eq!(parsed.body_mode, BodyMode::RawJson);
     }
 }

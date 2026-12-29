@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{Collection, Environment};
+use crate::models::{Collection, Environment, HistoryEntry, MAX_HISTORY_ENTRIES};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspaceState {
@@ -17,9 +17,10 @@ pub struct LoadedData {
     pub collections: Vec<Collection>,
     pub environments: Vec<Environment>,
     pub workspace: WorkspaceState,
+    pub history: Vec<HistoryEntry>,
 }
 
-/// Persists collections, environments, and workspace state as human-readable,
+/// Persists collections, environments, history, and workspace state as human-readable,
 /// Git-friendly `.json` files under a local `data/` directory.
 pub struct Storage {
     base_dir: PathBuf,
@@ -48,6 +49,10 @@ impl Storage {
         self.base_dir.join("workspace.json")
     }
 
+    fn history_file(&self) -> PathBuf {
+        self.base_dir.join("history.json")
+    }
+
     pub fn ensure_dirs(&self) -> Result<(), String> {
         fs::create_dir_all(self.collections_dir())
             .map_err(|e| format!("Failed to create collections directory: {e}"))?;
@@ -67,6 +72,14 @@ impl Storage {
             .and_then(|raw| serde_json::from_str::<WorkspaceState>(&raw).ok())
             .unwrap_or_default();
 
+        let mut history = fs::read_to_string(self.history_file())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<HistoryEntry>>(&raw).ok())
+            .unwrap_or_default();
+        if history.len() > MAX_HISTORY_ENTRIES {
+            history.truncate(MAX_HISTORY_ENTRIES);
+        }
+
         let mut seeded = false;
         if collections.is_empty() {
             collections.push(Collection::sample_default());
@@ -81,9 +94,18 @@ impl Storage {
             seeded = true;
         }
 
-        // Sort deterministically by name (then id) so UI order is stable across platforms.
-        collections.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-        environments.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        collections.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        environments.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
 
         if seeded {
             let _ = self.save_all(&collections, &environments, &workspace);
@@ -93,6 +115,7 @@ impl Storage {
             collections,
             environments,
             workspace,
+            history,
         }
     }
 
@@ -104,23 +127,29 @@ impl Storage {
     ) -> Result<(), String> {
         self.ensure_dirs()?;
 
-        save_json_dir(
-            &self.collections_dir(),
-            collections,
-            |c| sanitize_filename(&c.id),
-        )?;
+        save_json_dir(&self.collections_dir(), collections, |c| {
+            sanitize_filename(&c.id)
+        })?;
 
-        save_json_dir(
-            &self.environments_dir(),
-            environments,
-            |e| sanitize_filename(&e.id),
-        )?;
+        save_json_dir(&self.environments_dir(), environments, |e| {
+            sanitize_filename(&e.id)
+        })?;
 
         let ws_json = serde_json::to_string_pretty(workspace)
             .map_err(|e| format!("Failed to serialize workspace state: {e}"))?;
         fs::write(self.workspace_file(), format!("{ws_json}\n"))
             .map_err(|e| format!("Failed to write workspace.json: {e}"))?;
 
+        Ok(())
+    }
+
+    pub fn save_history(&self, history: &[HistoryEntry]) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let capped = &history[..history.len().min(MAX_HISTORY_ENTRIES)];
+        let json = serde_json::to_string_pretty(capped)
+            .map_err(|e| format!("Failed to serialize history.json: {e}"))?;
+        fs::write(self.history_file(), format!("{json}\n"))
+            .map_err(|e| format!("Failed to write history.json: {e}"))?;
         Ok(())
     }
 }
@@ -181,7 +210,6 @@ fn save_json_dir<T: Serialize>(
         keep_files.insert(file_name);
     }
 
-    // Remove stale .json files for deleted items so Git stays clean.
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -202,7 +230,7 @@ fn save_json_dir<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ApiRequest, HttpMethod, KeyValue};
+    use crate::models::{ApiRequest, ApiResponse, HttpMethod, KeyValue, push_history_entry};
 
     #[test]
     fn roundtrip_save_and_load() {
@@ -221,7 +249,8 @@ mod tests {
         col.requests.push(req.clone());
 
         let mut env = Environment::new("Local");
-        env.variables.push(KeyValue::new("BASE", "http://127.0.0.1:8080"));
+        env.variables
+            .push(KeyValue::new("BASE", "http://127.0.0.1:8080"));
 
         let ws = WorkspaceState {
             active_environment_id: Some(env.id.clone()),
@@ -229,9 +258,28 @@ mod tests {
             selected_request_id: Some(req.id.clone()),
         };
 
+        let mut history = Vec::new();
+        push_history_entry(
+            &mut history,
+            HistoryEntry::from_execution(
+                req.clone(),
+                &ApiResponse {
+                    status: 200,
+                    duration_ms: 42,
+                    size_bytes: 12,
+                    headers: Vec::new(),
+                    body: "{\"ok\":true}".into(),
+                    error: None,
+                },
+            ),
+        );
+
         storage
             .save_all(&[col.clone()], &[env.clone()], &ws)
             .expect("save should succeed");
+        storage
+            .save_history(&history)
+            .expect("save_history should succeed");
 
         let loaded = storage.load_all();
         assert_eq!(loaded.collections.len(), 1);
@@ -239,6 +287,8 @@ mod tests {
         assert_eq!(loaded.environments.len(), 1);
         assert_eq!(loaded.environments[0], env);
         assert_eq!(loaded.workspace.active_environment_id, Some(env.id));
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].status, Some(200));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

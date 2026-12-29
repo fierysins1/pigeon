@@ -139,11 +139,9 @@ pub fn apply_custom_fonts(ctx: &Context) {
         .or_default()
         .insert(0, "roboto".to_owned());
 
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "jetbrains_mono".to_owned());
+    let mono_family = fonts.families.entry(FontFamily::Monospace).or_default();
+    mono_family.insert(0, "jetbrains_mono".to_owned());
+    mono_family.push("roboto".to_owned());
 
     // Register Phosphor vector icon font as fallback for monochrome UI icons.
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
